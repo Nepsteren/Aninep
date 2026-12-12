@@ -18,6 +18,9 @@ services:
     environment:
       DATABASE_URL: "${DATABASE_URL:-postgres://anime:anime_dev@db:5432/anime?sslmode=disable}"
       JWT_SECRET: "${JWT_SECRET:-local-dev-secret-change-before-deploy}"
+      APP_ENV: "${APP_ENV:-development}"
+      ENABLE_MOCK_WEBHOOK: "${ENABLE_MOCK_WEBHOOK:-false}"
+      WEBHOOK_SECRET: "${WEBHOOK_SECRET:-}"
       PORT: "8080"
       CORS_ORIGIN: "${CORS_ORIGIN:-http://localhost:8088}"
     depends_on:

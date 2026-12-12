@@ -2,8 +2,13 @@ package http
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -43,15 +48,21 @@ func New(pool *pgxpool.Pool, logger *zap.Logger, cfg config.Config) http.Handler
 	r.Group(func(a chi.Router) {
 		a.Use(s.auth)
 		a.Get("/api/me", s.me)
+		a.Get("/api/profile", s.profile)
+		a.Get("/api/history", s.history)
 		a.Post("/api/titles/{slug}/comments", s.addComment)
 		a.Put("/api/progress", s.saveProgress)
 		a.Get("/api/progress/{episodeID}", s.getProgress)
 	})
 	r.Get("/api/home", s.home)
 	r.Get("/api/titles", s.titles)
+	r.Get("/api/catalog/options", s.catalogOptions)
 	r.Get("/api/titles/random", s.randomTitle)
 	r.Get("/api/titles/{slug}", s.title)
-	r.Post("/api/billing/mock-webhook", s.webhook)
+	if s.cfg.EnableMockWebhook && s.cfg.AppEnv != "production" {
+		r.Post("/api/billing/mock-webhook", s.webhook)
+	}
+	r.Post("/api/billing/webhook", s.providerWebhook)
 	return r
 }
 func write(w http.ResponseWriter, status int, v any) {
@@ -168,6 +179,45 @@ func (s *Server) me(w http.ResponseWriter, r *http.Request) {
 	out = map[string]any{"id": id, "email": email, "username": name, "avatar_url": avatar, "is_premium": premium}
 	write(w, 200, out)
 }
+func (s *Server) profile(w http.ResponseWriter, r *http.Request) {
+	var id int64
+	var email, username string
+	var avatar *string
+	var premium bool
+	var expires *time.Time
+	err := s.db.QueryRow(r.Context(), `SELECT u.id,u.email,u.username,u.avatar_url,COALESCE(sub.status='active' AND sub.expires_at>now(),false),sub.expires_at FROM users u LEFT JOIN subscriptions sub ON sub.user_id=u.id WHERE u.id=$1`, userID(r)).Scan(&id, &email, &username, &avatar, &premium, &expires)
+	if err != nil {
+		write(w, 404, map[string]string{"error": "profile not found"})
+		return
+	}
+	write(w, 200, map[string]any{"user": map[string]any{"id": id, "email": email, "username": username, "avatar_url": avatar}, "is_premium": premium, "subscription_expires_at": expires})
+}
+func (s *Server) history(w http.ResponseWriter, r *http.Request) {
+	rows, err := s.db.Query(r.Context(), `SELECT wp.episode_id,wp.variant_id,wp.position_sec,wp.updated_at,e.number episode_number,e.name episode_name,t.slug title_slug,t.title title,v.kind,st.name studio FROM watch_progress wp JOIN episodes e ON e.id=wp.episode_id JOIN titles t ON t.id=e.title_id JOIN episode_variants v ON v.id=wp.variant_id JOIN studios st ON st.id=v.studio_id WHERE wp.user_id=$1 ORDER BY wp.updated_at DESC LIMIT 100`, userID(r))
+	if err != nil {
+		write(w, 500, map[string]string{"error": "history query failed"})
+		return
+	}
+	write(w, 200, rowsMaps(rows))
+}
+func (s *Server) catalogOptions(w http.ResponseWriter, r *http.Request) {
+	genres, err := s.db.Query(r.Context(), `SELECT slug,name FROM genres ORDER BY name`)
+	if err != nil {
+		write(w, 500, nil)
+		return
+	}
+	defer genres.Close()
+	studios, err := s.db.Query(r.Context(), `SELECT slug,name FROM studios ORDER BY name`)
+	if err != nil {
+		write(w, 500, nil)
+		return
+	}
+	defer studios.Close()
+	var minYear, maxYear int
+	_ = s.db.QueryRow(r.Context(), `SELECT COALESCE(min(year),2000),COALESCE(max(year),EXTRACT(YEAR FROM now())::int) FROM titles`).Scan(&minYear, &maxYear)
+	write(w, 200, map[string]any{"genres": rowsMaps(genres), "studios": rowsMaps(studios), "min_year": minYear, "max_year": maxYear})
+}
+
 func (s *Server) home(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	featured, _ := s.db.Query(ctx, `SELECT id,slug,title,description,poster_url,format,status,year,rating,views_count FROM titles WHERE is_featured ORDER BY rating DESC`)
@@ -209,38 +259,72 @@ func (s *Server) titles(w http.ResponseWriter, r *http.Request) {
 	}
 	args := []any{}
 	where := []string{"TRUE"}
-	add := func(col, val string) {
-		if val != "" {
-			args = append(args, val)
-			where = append(where, col+"=$"+strconv.Itoa(len(args)))
+	add := func(sql string, v any) {
+		if v != nil {
+			args = append(args, v)
+			where = append(where, fmt.Sprintf(sql, len(args)))
 		}
 	}
-	add("t.format", q.Get("format"))
-	add("t.status", q.Get("status"))
-	add("t.country", q.Get("country"))
-	if y := q.Get("year"); y != "" {
-		args = append(args, y)
-		where = append(where, "t.year=$"+strconv.Itoa(len(args)))
+	if v := q.Get("format"); v != "" {
+		add("t.format=$%d", v)
 	}
-	if g := q.Get("genre"); g != "" {
-		args = append(args, g)
-		where = append(where, "EXISTS(SELECT 1 FROM title_genres tg JOIN genres g ON g.id=tg.genre_id WHERE tg.title_id=t.id AND g.slug=$"+strconv.Itoa(len(args))+")")
+	if v := q.Get("status"); v != "" {
+		add("t.status=$%d", v)
 	}
-	if st := q.Get("studio"); st != "" {
-		args = append(args, st)
-		where = append(where, "EXISTS(SELECT 1 FROM episodes e JOIN episode_variants v ON v.episode_id=e.id JOIN studios s ON s.id=v.studio_id WHERE e.title_id=t.id AND s.slug=$"+strconv.Itoa(len(args))+")")
+	if v := q.Get("genre"); v != "" {
+		add("EXISTS(SELECT 1 FROM title_genres tg JOIN genres g ON g.id=tg.genre_id WHERE tg.title_id=t.id AND g.slug=$%d)", v)
 	}
-	if search := q.Get("q"); search != "" {
-		args = append(args, "%"+search+"%")
-		where = append(where, "(t.title ILIKE $"+strconv.Itoa(len(args))+" OR t.description ILIKE $"+strconv.Itoa(len(args))+")")
+	if v := q.Get("studio"); v != "" {
+		add("EXISTS(SELECT 1 FROM episodes e JOIN episode_variants ev ON ev.episode_id=e.id JOIN studios st ON st.id=ev.studio_id WHERE e.title_id=t.id AND st.slug=$%d)", v)
 	}
-	sql := `SELECT t.id,t.slug,t.title,t.description,t.poster_url,t.format,t.status,t.country,t.year,t.rating,t.views_count,(SELECT count(*) FROM comments c WHERE c.title_id=t.id) comment_count FROM titles t WHERE ` + strings.Join(where, " AND ") + ` ORDER BY ` + sortSQL + ` LIMIT 100`
+	if v := q.Get("kind"); v != "" {
+		add("EXISTS(SELECT 1 FROM episodes e JOIN episode_variants ev ON ev.episode_id=e.id WHERE e.title_id=t.id AND ev.kind=$%d)", v)
+	}
+	if v := q.Get("year_from"); v != "" {
+		if n, e := strconv.Atoi(v); e == nil {
+			add("t.year >= $%d", n)
+		}
+	}
+	if v := q.Get("year_to"); v != "" {
+		if n, e := strconv.Atoi(v); e == nil {
+			add("t.year <= $%d", n)
+		}
+	}
+	if v := q.Get("year"); v != "" {
+		if n, e := strconv.Atoi(v); e == nil {
+			add("t.year=$%d", n)
+		}
+	}
+	if v := strings.TrimSpace(q.Get("q")); v != "" {
+		args = append(args, "%"+v+"%")
+		n := len(args)
+		where = append(where, fmt.Sprintf("(t.title ILIKE $%d OR t.description ILIKE $%d)", n, n))
+	}
+	base := ` FROM titles t WHERE ` + strings.Join(where, " AND ")
+	var total int
+	if err := s.db.QueryRow(r.Context(), `SELECT count(*)`+base, args...).Scan(&total); err != nil {
+		write(w, 500, map[string]string{"error": "count failed"})
+		return
+	}
+	page, _ := strconv.Atoi(q.Get("page"))
+	if page < 1 {
+		page = 1
+	}
+	size, _ := strconv.Atoi(q.Get("page_size"))
+	if size < 1 || size > 60 {
+		size = 24
+	}
+	args = append(args, size)
+	limitArg := len(args)
+	args = append(args, (page-1)*size)
+	offsetArg := len(args)
+	sql := `SELECT t.id,t.slug,t.title,t.description,t.poster_url,t.format,t.status,t.country,t.year,t.rating,t.views_count,(SELECT count(*) FROM comments c WHERE c.title_id=t.id) comment_count` + base + ` ORDER BY ` + sortSQL + fmt.Sprintf(" LIMIT $%d OFFSET $%d", limitArg, offsetArg)
 	rows, e := s.db.Query(r.Context(), sql, args...)
 	if e != nil {
 		write(w, 500, map[string]string{"error": "query failed"})
 		return
 	}
-	write(w, 200, rowsMaps(rows))
+	write(w, 200, map[string]any{"items": rowsMaps(rows), "total": total, "page": page, "page_size": size, "pages": (total + size - 1) / size})
 }
 func (s *Server) randomTitle(w http.ResponseWriter, r *http.Request) {
 	var slug string
@@ -319,6 +403,32 @@ func (s *Server) getProgress(w http.ResponseWriter, r *http.Request) {
 	}
 	write(w, 200, map[string]float64{"position_sec": pos})
 }
+
+// providerWebhook is a provider-neutral HMAC verification scaffold. Configure WEBHOOK_SECRET
+// with the payment provider secret and adapt the payload mapping to that provider's event schema.
+func (s *Server) providerWebhook(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.WebhookSecret == "" {
+		write(w, 503, map[string]string{"error": "webhook provider is not configured"})
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err != nil {
+		write(w, 400, nil)
+		return
+	}
+	provided := strings.TrimPrefix(r.Header.Get("X-Provider-Signature"), "sha256=")
+	mac := hmac.New(sha256.New, []byte(s.cfg.WebhookSecret))
+	_, _ = mac.Write(body)
+	want := hex.EncodeToString(mac.Sum(nil))
+	got, err := hex.DecodeString(provided)
+	if err != nil || !hmac.Equal([]byte(want), []byte(hex.EncodeToString(got))) {
+		write(w, 401, map[string]string{"error": "invalid signature"})
+		return
+	}
+	// Signature is verified; provider-specific event handling is intentionally not guessed.
+	write(w, 202, map[string]bool{"signature_valid": true, "processed": false})
+}
+
 func (s *Server) webhook(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		PaymentID string `json:"payment_id"`

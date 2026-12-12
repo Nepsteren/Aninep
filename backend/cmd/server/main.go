@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -18,6 +19,12 @@ import (
 
 func main() {
 	cfg := config.Load()
+	if cfg.AppEnv == "production" && (strings.TrimSpace(cfg.JWTSecret) == "" || cfg.JWTSecret == "dev-only-change-me" || cfg.JWTSecret == "local-dev-secret-change-before-deploy") {
+		log.Fatal("JWT_SECRET must be set to a non-demo secret in production")
+	}
+	if cfg.AppEnv == "production" {
+		cfg.EnableMockWebhook = false
+	}
 	logger, err := zap.NewProduction()
 	if err != nil {
 		log.Fatal(err)

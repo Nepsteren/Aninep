@@ -6,7 +6,10 @@ import (
 	"strings"
 )
 
-type Config struct{ DatabaseURL, JWTSecret, Port, CORSOrigin string }
+type Config struct {
+	DatabaseURL, JWTSecret, Port, CORSOrigin, AppEnv, WebhookSecret string
+	EnableMockWebhook                                               bool
+}
 
 func Load() Config {
 	// Minimal .env reader; process environment always wins.
@@ -33,5 +36,10 @@ func Load() Config {
 		}
 		return d
 	}
-	return Config{get("DATABASE_URL", "postgres://anime:anime_dev@localhost:5432/anime?sslmode=disable"), get("JWT_SECRET", "dev-only-change-me"), get("PORT", "8080"), get("CORS_ORIGIN", "http://localhost:8088")}
+	return Config{
+		DatabaseURL: get("DATABASE_URL", "postgres://anime:anime_dev@localhost:5432/anime?sslmode=disable"),
+		JWTSecret:   get("JWT_SECRET", "dev-only-change-me"), Port: get("PORT", "8080"),
+		CORSOrigin: get("CORS_ORIGIN", "http://localhost:8088"), AppEnv: strings.ToLower(strings.TrimSpace(get("APP_ENV", "development"))),
+		WebhookSecret: get("WEBHOOK_SECRET", ""), EnableMockWebhook: strings.EqualFold(get("ENABLE_MOCK_WEBHOOK", "false"), "true"),
+	}
 }

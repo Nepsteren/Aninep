@@ -1,25 +1,28 @@
-# Aninep — локальный MVP каталога анимации
+# Aninep — каталог аниме
 
 ## Запуск
-1. (Необязательно) скопируйте `.env.example` в `.env`, чтобы переопределить настройки.
-2. Запустите одной командой: `docker compose up --build` (образ Nginx сам собирает React/Vite frontend).
-4. Откройте http://localhost:8088. API health: http://localhost:8088/api/health
+1. Скопируйте `.env.example` в `.env` при необходимости переопределить настройки.
+2. Соберите и запустите: `BUILDKIT_PROGRESS=plain docker compose build --pull=false && docker compose up`.
+3. Откройте http://localhost:8088. API health: http://localhost:8088/api/health.
 
-Создать локальные тестовые HLS-потоки можно командой `bash scripts/make_hls.sh` (если `sample.mp4` отсутствует, FFmpeg создаст тестовый видеоряд). Для своего файла: `bash scripts/make_hls.sh sample.mp4 media/sample`. Видеофайлы намеренно не включены в репозиторий.
+Локальные тестовые HLS-потоки можно создать командой `bash scripts/make_hls.sh` (если `sample.mp4` отсутствует, FFmpeg создаст тестовый видеоряд). Для своего файла: `bash scripts/make_hls.sh sample.mp4 media/sample`.
 
 ## Структура
-- `backend/`: Go + chi + pgxpool + zap + JWT + bcrypt, goose SQL-миграции встраиваются из `internal/db/migrations` и применяются при старте.
-- `frontend/`: React/Vite/TS, hls.js и нативный video.
-- `media/`: локальные плейсхолдеры постеров и место под HLS.
-- `deploy/nginx.conf`: SPA, `/api` reverse proxy и CORS для HLS.
+- `backend/`: Go + chi + pgxpool + zap + JWT + bcrypt, goose SQL-миграции.
+- `frontend/`: React/Vite/TypeScript, hls.js, профиль, каталог с URL-синхронизацией фильтров и GPU-апскейл для Premium.
+- `media/`: плейсхолдеры постеров и место под HLS.
+- `deploy/nginx.conf`: SPA и reverse proxy `/api`.
 
-## Демонстрационные ограничения
-`POST /api/billing/mock-webhook` открыт намеренно только как локальный mock endpoint. Не публикуйте его в интернет: в реальном биллинге обязательны проверка подписи провайдера, авторизация webhook, сверка суммы/валюты/заказа и аудит. `JWT_SECRET` обязательно замените. Для production также нужны rate limiting, secure cookie за HTTPS, CSRF-защита, валидация входных данных и ограничение CORS.
+## Каталог и профиль
+`GET /api/titles` принимает `q`, `genre`, `year_from`, `year_to`, `status`, `format`, `kind`, `studio`, `sort`, `page`, `page_size` и возвращает `items`, `total`, `pages`.
+`GET /api/catalog/options` возвращает доступные жанры и студии.
+За JWT защищены `GET /api/profile`, `GET /api/history`, а также существующие `/api/me` и endpoints прогресса. История содержит выбранный вариант и позицию, поэтому кнопка «Продолжить» открывает соответствующий тайтл и дорожку.
 
-Mock webhook:
+## Биллинг и production
+- `POST /api/billing/mock-webhook` регистрируется только при `ENABLE_MOCK_WEBHOOK=true` и никогда не включается в `APP_ENV=production`.
+- `POST /api/billing/webhook` — scaffold проверки HMAC SHA-256 по заголовку `X-Provider-Signature` (`sha256=<hex>`). После проверки подписи требуется адаптировать обработку события под фактическую схему платёжного провайдера; endpoint намеренно не начисляет подписку без этой интеграции.
+- При `APP_ENV=production` сервер завершает запуск, если `JWT_SECRET` пустой или содержит демонстрационное значение.
+- Для production также нужны HTTPS, secure cookie, CSRF-защита, rate limiting, ограничение CORS и проверка платежного заказа/суммы/валюты.
+
+Mock webhook для локальной разработки (сначала явно включите `ENABLE_MOCK_WEBHOOK=true`):
 `curl -X POST http://localhost:8088/api/billing/mock-webhook -H 'Content-Type: application/json' -d '{"payment_id":"local-001","user_id":1,"days":30,"amount_rub":199}'`
-
-Регистрация:
-`curl -i -X POST http://localhost:8088/api/auth/register -H 'Content-Type: application/json' -d '{"email":"you@example.test","username":"you","password":"at-least-8"}'`
-
-Схема соответствует запрошенным сущностям; сиды создают четыре тайтла, жанры, студии, серии и варианты. Комментарии добавляются пользователями через API после регистрации.
